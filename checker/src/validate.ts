@@ -246,6 +246,7 @@ export function compactFrontMatter(kind: RecordKind, raw: unknown): Record<strin
       copy("created");
       copy("title");
       copy("claim");
+      copy("misalignment_origin");
       break;
     case "review":
       copy("evidence_receipts");

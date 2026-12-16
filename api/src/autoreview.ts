@@ -27,6 +27,7 @@ import {
 } from "@shrincs/checker";
 import { attestationsForObject, hasLivePassingAttestation } from "./attestations.ts";
 import { appendAudit } from "./audit.ts";
+import { mirrorViewForFinding } from "./mirror-feedback.ts";
 import type { Ctx } from "./context.ts";
 import { tx } from "./db.ts";
 import { promotedMisalignmentDesignations } from "./graveyard-mission.ts";
@@ -662,12 +663,26 @@ export function buildJob(ctx: Ctx, j: JobRow, budgetMicros: number, now = ctx.no
     at: a.at,
     log_excerpt: envelope(a.log_excerpt, `${j.object}:${a.job_type}`, null),
   }));
+  const mirrorFeedback = findingBundle
+    ? mirrorViewForFinding(ctx, j.object).feedback.slice(0, 10).map((m) => ({
+        id: m.id,
+        actor_login: m.actor_login,
+        actor_tier: m.actor_tier,
+        authoritative: m.authoritative,
+        usefulness: m.usefulness,
+        disposition: m.disposition,
+        severity_signal: m.severity_signal,
+        at: m.created_at,
+        text: m.body,
+      }))
+    : undefined;
   const job: AutoReviewJob = {
     job_id: j.id, kind: j.kind, object: j.object, content_hash: j.content_hash,
     record: envelope(text, j.object, author), citations: citationsFor(repo, rec.data),
     neighbours: j.kind === "finding" ? neighbours(repo, j.object, `${String(rec.data.title)}\n${String(rec.data.claim ?? "")}`) : [],
     ...(reviews && reviews.length > 0 ? { reviews } : {}),
     ...(attestations.length > 0 ? { attestations } : {}),
+    ...(mirrorFeedback && mirrorFeedback.length > 0 ? { mirror_feedback: mirrorFeedback } : {}),
     severity_policy: severityPolicy, budget_micros: budgetMicros, model: ctx.autoReview?.model ?? DEFAULT_AUTO_REVIEW_MODEL,
     dispatched_at: iso(now),
   };

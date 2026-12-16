@@ -69,6 +69,18 @@ export interface AutoReviewAttestation {
 }
 
 /** The job the API hands to the Lambda. Record text is already enveloped. */
+export interface AutoReviewMirrorFeedback {
+  id: string;
+  actor_login: string;
+  actor_tier: string;
+  authoritative: boolean;
+  usefulness: string | null;
+  disposition: string | null;
+  severity_signal: string | null;
+  at: string;
+  text: Envelope | null;
+}
+
 export interface AutoReviewJob {
   job_id: string;
   kind: AutoReviewKind;
@@ -82,6 +94,8 @@ export interface AutoReviewJob {
   reviews?: AutoReviewSwarmReview[];
   /** Matching offline runner execution attestations for this content hash (log_excerpt enveloped). */
   attestations?: AutoReviewAttestation[];
+  /** Maintainer and trusted-reviewer feedback from clean GitHub mirror forks (all untrusted, enveloped). */
+  mirror_feedback?: AutoReviewMirrorFeedback[];
   severity_policy: string;
   /** µUSD this item may still spend (per-item cap minus nothing yet); the Lambda checks it before each call. */
   budget_micros: number;
