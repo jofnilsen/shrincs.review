@@ -10,7 +10,7 @@ import { runSqlSync } from "./sqlite-client.ts";
 import { runSqlRead } from "./sqlite-reads.ts";
 import { ApiError, iso } from "./util.ts";
 
-export const ATTESTATION_STATUSES = ["passed", "failed", "timeout", "error"] as const;
+export const ATTESTATION_STATUSES = ["passed", "failed", "skipped", "timeout", "error"] as const;
 export type AttestationStatus = (typeof ATTESTATION_STATUSES)[number];
 export const ATTESTATION_JOB_TYPES = ["harness-untrusted", "crosstest", "lean-build", "rocq-build"] as const;
 export const LOG_EXCERPT_MAX_BYTES = 4096;

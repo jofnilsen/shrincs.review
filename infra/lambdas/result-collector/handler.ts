@@ -73,7 +73,7 @@ function iso(d: Date): string {
 type CollectorStage =
   | "lookup-job" | "reuse-check" | "open-check" | "store-check" | "reread-job" | "close-late-check"
   | "claim-job" | "read-result" | "release-claim" | "publish-log" | "settle-job" | "complete-check" | "create-completed-check"
-  | "mark-check-completed" | "emit-attestation";
+  | "mark-check-completed" | "emit-attestation" | "mark-attestation-sent";
 
 /** Outcome of the single-collection guard. A duplicate carries the row as read before the failed claim. */
 type Claim =
@@ -177,8 +177,7 @@ export class Collector {
     return id;
   });
 
-  private readonly emitAttestation = Effect.fnUntraced(function* (
-    this: Collector,
+  private buildAttestationPayload(
     job: JobRecord,
     opts: {
       objectId?: string;
@@ -192,16 +191,18 @@ export class Collector {
       logUrl?: string;
       at: string;
     },
-  ) {
-    if (job.test || !this.d.api) return;
-    const object = opts.objectId ?? job.object_id;
-    if (!object) return;
-    const contentHash = opts.contentHash ?? job.content_hash ?? job.head_sha;
+  ): ExecutionAttestedPayload | undefined {
+    if (job.test) return undefined;
+    // Prefer the dispatcher-recorded DynamoDB subject and hash over the VM manifest.
+    const object = job.object_id ?? opts.objectId;
+    if (!object) return undefined;
+    const contentHash = job.content_hash ?? opts.contentHash ?? job.head_sha;
     const deliveryKey = `exec-${job.job_id}`;
-    const checkUrl = opts.checkRunId !== undefined
-      ? `https://github.com/${this.d.config.repo}/runs/${opts.checkRunId}`
+    const checkRunId = opts.checkRunId ?? job.check_run_id;
+    const checkUrl = checkRunId !== undefined
+      ? `https://github.com/${this.d.config.repo}/runs/${checkRunId}`
       : (opts.logUrl ?? "");
-    const payload: ExecutionAttestedPayload = {
+    return {
       type: "execution.attested",
       delivery_key: deliveryKey,
       object,
@@ -215,7 +216,26 @@ export class Collector {
       check_url: checkUrl,
       at: opts.at,
     };
-    yield* this.collectorIO("emit-attestation", () => this.d.api!.postEvent(payload, deliveryKey));
+  }
+
+  private readonly emitAttestation = Effect.fnUntraced(function* (
+    this: Collector,
+    job: JobRecord,
+    payload: ExecutionAttestedPayload | undefined,
+    checkRunId?: number,
+  ) {
+    if (job.test || !this.d.api || !payload) return false;
+    const resolvedCheckId = checkRunId ?? job.check_run_id;
+    const finalPayload: ExecutionAttestedPayload = resolvedCheckId !== undefined
+      ? { ...payload, check_url: `https://github.com/${this.d.config.repo}/runs/${resolvedCheckId}` }
+      : payload;
+    yield* this.collectorIO("emit-attestation", () => this.d.api!.postEvent(finalPayload, finalPayload.delivery_key));
+    yield* this.collectorIO("mark-attestation-sent", () => this.d.jobs.updateItem(
+      job.job_id,
+      { attestation_sent_at: iso(this.d.now()) },
+      { attribute_not_exists: ["attestation_sent_at"] },
+    ));
+    return true;
   });
 
   /**
@@ -241,16 +261,28 @@ export class Collector {
   });
 
   /**
-   * A delivery that lost the claim. If the winner recorded a conclusion but its check-run update never completed
-   * (it failed and the event was redelivered), complete it now: the PATCH carries the same recorded fields. Without
-   * a check run ID this would create a second completed run if the winner is still working, so that case waits until
-   * the claim is older than the collector's own timeout (a winner still running cannot be that old).
+   * A delivery that lost the claim. If the winner recorded a conclusion but its check-run update or attestation
+   * delivery never completed (it failed and the event was redelivered), finish the remaining side effects now:
+   * the PATCH carries the same recorded fields and the attestation POST is idempotent by delivery_key. Without a
+   * check run ID, completing the check waits until the claim is older than the collector's own timeout so a winner
+   * still running cannot get a duplicate check run.
    */
   private readonly duplicate = Effect.fnUntraced(function* (this: Collector, job: JobRecord) {
-    if (job.test || !job.collected_at || job.conclusion === undefined || job.check_completed_at !== undefined) return "duplicate";
-    if (job.check_run_id === undefined && this.d.now().getTime() - Date.parse(job.collected_at) < WINNER_MAX_RUN_MS) return "duplicate";
-    yield* this.completeCheck(job, job.conclusion as Conclusion);
-    return "duplicate:check-completed";
+    if (job.test || !job.collected_at || job.conclusion === undefined) return "duplicate";
+    let checkRunId = job.check_run_id;
+    let checkCompleted = false;
+    if (job.check_completed_at === undefined) {
+      if (job.check_run_id === undefined && this.d.now().getTime() - Date.parse(job.collected_at) < WINNER_MAX_RUN_MS) return "duplicate";
+      checkRunId = yield* this.completeCheck(job, job.conclusion as Conclusion);
+      checkCompleted = true;
+    }
+    let attestationSent = false;
+    if (this.d.api && job.attestation && job.attestation_sent_at === undefined) {
+      attestationSent = yield* this.emitAttestation(job, job.attestation, checkRunId);
+    }
+    if (checkCompleted) return "duplicate:check-completed";
+    if (attestationSent) return "duplicate:attestation-sent";
+    return "duplicate";
   });
 
   closeWithout(instanceId: string, outcome: "timed_out" | "failure" | "cancelled", reason: Reason | undefined): Promise<string> {
@@ -266,22 +298,22 @@ export class Collector {
     if (claim.outcome === "duplicate") return yield* this.duplicate(claim.job);
     const job = claim.job;
     const finishedAt = job.finished_at ?? iso(this.d.now());
+    const attestation = outcome === "timed_out"
+      ? this.buildAttestationPayload(job, {
+        status: "timeout",
+        exitCode: -1,
+        durationS: job.started_at ? Math.max(0, Math.round((Date.parse(finishedAt) - Date.parse(job.started_at)) / 1000)) : 0,
+        logExcerpt: "",
+        at: finishedAt,
+      })
+      : undefined;
     const checkRunId = yield* this.settle(job, claimedIn, outcome, {
       state: outcome === "cancelled" ? "CANCELLED" : outcome === "timed_out" ? "TIMED_OUT" : "FAILED",
       reason: reason ?? (outcome === "timed_out" ? "timeout" : job.reason),
       finished_at: finishedAt,
+      ...(attestation ? { attestation } : {}),
     });
-    if (outcome === "timed_out") {
-      const durationS = job.started_at ? Math.max(0, Math.round((Date.parse(finishedAt) - Date.parse(job.started_at)) / 1000)) : 0;
-      yield* this.emitAttestation(job, {
-        status: "timeout",
-        exitCode: -1,
-        durationS,
-        logExcerpt: "",
-        checkRunId,
-        at: finishedAt,
-      });
-    }
+    yield* this.emitAttestation(job, attestation, checkRunId);
     return `${outcome}:${job.job_id}`;
   });
 
@@ -342,13 +374,8 @@ export class Collector {
     const conclusion: Conclusion = manifest?.status === "passed" ? "success" : "failure";
     const state: JobState = manifest && manifest.status !== "error" ? "DONE" : "FAILED";
     const result = manifest ? { status: manifest.status, exit_code: manifest.exit_code, duration_s: manifest.duration_s, ...(manifest.tests ? { tests: manifest.tests } : {}) } : job.result;
-    const checkRunId = yield* this.settle(job, "RUNNING", conclusion, {
-      state, finished_at: now, ...(result ? { result } : {}),
-      ...(invalid ? { reason: invalid } : {}),
-      ...(log_url ? { log_url } : {}),
-    });
-    if (manifest) {
-      yield* this.emitAttestation(job, {
+    const attestation = manifest
+      ? this.buildAttestationPayload(job, {
         objectId: manifest.object_id,
         contentHash: manifest.content_hash,
         status: manifest.status,
@@ -356,11 +383,17 @@ export class Collector {
         durationS: manifest.duration_s,
         toolchainDigest: manifest.toolchain_digest,
         logExcerpt: sanitizedLogText,
-        checkRunId,
         logUrl: log_url,
         at: now,
-      });
-    }
+      })
+      : undefined;
+    const checkRunId = yield* this.settle(job, "RUNNING", conclusion, {
+      state, finished_at: now, ...(result ? { result } : {}),
+      ...(invalid ? { reason: invalid } : {}),
+      ...(log_url ? { log_url } : {}),
+      ...(attestation ? { attestation } : {}),
+    });
+    yield* this.emitAttestation(job, attestation, checkRunId);
     return `${invalid ?? "collected"}:${job.job_id}`;
   });
 }

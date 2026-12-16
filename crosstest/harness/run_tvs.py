@@ -306,7 +306,12 @@ def main(argv: list[str] | None = None) -> int:
         "errors": all_errors,
     }
     print(json.dumps(summary, sort_keys=True))
-    return 0 if total_failed == 0 else 1
+    if total_failed > 0:
+        return 1
+    if not args.dry_run and total_passed == 0:
+        # In execute mode, never report exit 0 (passed) when no vectors were actually executed against pinned binaries.
+        return 6
+    return 0
 
 
 if __name__ == "__main__":

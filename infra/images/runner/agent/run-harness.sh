@@ -7,21 +7,23 @@
 #
 # Dispatches by `job_type`:
 #   - harness-untrusted: executes declarative `witness.json` (shrincs-witness/1) or falls back to `sh run.sh`
-#   - crosstest:         runs platform-locked `crosstest/harness/run_tvs.py` offline against mounted pins
-#   - lean-build:        runs offline `lake build` + `scripts/runner/check-lean-axioms.py` in `proofs/lean`
+#   - crosstest:         runs read-only `/harness/run_tvs.py` offline against mounted pins (never from PR checkout)
+#   - lean-build:        runs read-only `/harness/check-lean-axioms.py` (static + `--run-lean`) + offline `lake build`
 #   - rocq-build:        runs offline Nix/Rocq check against pinned `PIN-R4-libshrincs` in `proofs/rocq`
 #
-# Exit: 0 all passed, 1 any failed (or an entry was refused), 3 unpack failed, 4 bad job file,
-#       5 nothing ran (evidence_dirs non-empty on harness-untrusted, none refused, none had witness.json or run.sh).
+# Exit: 0 all passed, 1 any failed (or an entry was refused), 3 unpack failed or harness script missing, 4 bad job file,
+#       5 nothing ran (evidence_dirs non-empty on harness-untrusted, none refused, none had witness.json or run.sh),
+#       6 skipped (crosstest dry-run without pinned binaries — schema checked only, cannot attest execution).
 # Everything printed here is untrusted log text; the result-collector sanitises it.
 #
-# SHRINCS_HARNESS_INPUT / SHRINCS_HARNESS_WORK exist for the local tests only (infra/tests/runner-agent.test.ts);
-# the agent never sets them, so in a job they are always the contract paths.
+# SHRINCS_HARNESS_INPUT / SHRINCS_HARNESS_WORK / SHRINCS_HARNESS_DIR exist for the local tests only
+# (infra/tests/runner-agent.test.ts); the agent never sets them, so in a job they are always the contract paths.
 set -u
 umask 022
 
 INPUT=${SHRINCS_HARNESS_INPUT:-/input}
 WORK=${SHRINCS_HARNESS_WORK:-/work}
+HARNESS_DIR=${SHRINCS_HARNESS_DIR:-/harness}
 SRC=$WORK/src
 export HOME=/tmp TMPDIR=/tmp LC_ALL=C.UTF-8
 
@@ -237,8 +239,9 @@ case "$JOB_TYPE" in
     ;;
 
   crosstest)
-    RUNNER="$SRC/crosstest/harness/run_tvs.py"
-    [ -f "$RUNNER" ] || { echo "shrincs-harness: missing crosstest/harness/run_tvs.py"; exit 3; }
+    # Run the platform-baked verification script from the read-only /harness mount (never from the untrusted PR tree).
+    RUNNER="$HARNESS_DIR/run_tvs.py"
+    [ -f "$RUNNER" ] || { echo "shrincs-harness: missing read-only harness script $RUNNER"; exit 3; }
     TARGETS=()
     for d in "$SRC"/crosstest/vectors/TVS-*; do
       [ -d "$d" ] && [ -f "$d/vectors.jsonl" ] && TARGETS+=("$d")
@@ -248,28 +251,44 @@ case "$JOB_TYPE" in
       exit 5
     fi
     PIN_BIN="${SHRINCS_PIN_BIN_DIR:-/opt/shrincs/pins/bin}"
-    if [ -d "$PIN_BIN" ] && [ -n "$(ls -A "$PIN_BIN" 2>/dev/null)" ]; then
-      python3 -I "$RUNNER" --bin-dir "$PIN_BIN" "${TARGETS[@]}" 2>&1
-    else
-      python3 -I "$RUNNER" --dry-run "${TARGETS[@]}" 2>&1
+    HAS_BIN=0
+    if [ -d "$PIN_BIN" ]; then
+      for b in "$PIN_BIN"/*; do
+        if [ -f "$b" ] && [ -x "$b" ]; then
+          HAS_BIN=1
+          break
+        fi
+      done
     fi
-    exit $?
+    if [ "$HAS_BIN" -eq 1 ]; then
+      python3 -I "$RUNNER" --bin-dir "$PIN_BIN" "${TARGETS[@]}" 2>&1
+      exit $?
+    else
+      # Validate vector schema for diagnostic logs, but NEVER report passed / exit 0 without executing pinned binaries.
+      python3 -I "$RUNNER" --dry-run "${TARGETS[@]}" 2>&1 || exit 1
+      echo "shrincs-harness: skipped (no executable pinned binaries in $PIN_BIN; dry-run schema check cannot attest execution)"
+      exit 6
+    fi
     ;;
 
   lean-build)
+    # Run the platform-baked axiom checker from the read-only /harness mount (never from the untrusted PR tree)
+    # and fail closed if it is missing.
+    AXIOM_CHECK="$HARNESS_DIR/check-lean-axioms.py"
+    [ -f "$AXIOM_CHECK" ] || { echo "shrincs-harness: missing read-only harness script $AXIOM_CHECK"; exit 3; }
     LEAN_DIR="$SRC/proofs/lean"
     [ -d "$LEAN_DIR" ] || { echo "shrincs-harness: missing proofs/lean"; exit 3; }
     FAILED=0
+    # Static scan before `lake build` so build-time code cannot tamper with source files before inspection.
+    python3 -I "$AXIOM_CHECK" --lean-dir "$LEAN_DIR" "$LEAN_DIR/review" 2>&1 || FAILED=1
     if command -v lake >/dev/null 2>&1; then
       (cd -- "$LEAN_DIR" && LAKE_NO_FETCH=1 lake build) </dev/null 2>&1 || FAILED=1
     else
       echo "shrincs-harness: lake toolchain not installed in container"
       FAILED=1
     fi
-    AXIOM_CHECK="$SRC/scripts/runner/check-lean-axioms.py"
-    if [ -f "$AXIOM_CHECK" ]; then
-      python3 -I "$AXIOM_CHECK" --lean-dir "$LEAN_DIR" "$LEAN_DIR/review" 2>&1 || FAILED=1
-    fi
+    # Dynamic `#print axioms` check against compiled `.olean` outputs via `--run-lean`.
+    python3 -I "$AXIOM_CHECK" --lean-dir "$LEAN_DIR" --run-lean "$LEAN_DIR/review" 2>&1 || FAILED=1
     exit "$FAILED"
     ;;
 

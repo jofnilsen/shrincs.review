@@ -9,7 +9,7 @@
 import { zstdDecompressSync } from "node:zlib";
 
 export const MANIFEST_SCHEMA = "shrincs-result-1";
-export const RESULT_STATUSES = ["passed", "failed", "error"] as const;
+export const RESULT_STATUSES = ["passed", "failed", "skipped", "error"] as const;
 export type ResultStatus = (typeof RESULT_STATUSES)[number];
 
 export interface ResultManifest {

@@ -12,8 +12,21 @@
 // pins (isProofRelated) or the model's `proof_related` flag; its designation is ADVISORY and sets no outcome until a
 // prover verification is recorded (a completed proof development that compiles and that the verifier agrees is
 // valid; `shrincs-admin auto-review prover-verified`). After that the normal rules above apply.
+import { createHash } from "node:crypto";
 import { envelope, type Envelope } from "./envelope.ts";
+import { parseFrontMatter } from "./frontmatter.ts";
 import type { Severity } from "./model.ts";
+
+/** Hash of one parsed record (`[path, data, body]`), shared by the API auto-reviewer and runner dispatcher. */
+export function computeRecordHash(path: string, data: unknown, body: string): string {
+  return createHash("sha256").update(JSON.stringify([path, data, body])).digest("hex");
+}
+
+/** Parse a record's markdown text and compute the exact `hashRecord` SHA-256 used by auto-review and attestations. */
+export function hashRecordMarkdown(path: string, rawMarkdown: string): string {
+  const { data, body } = parseFrontMatter(rawMarkdown, path);
+  return computeRecordHash(path, data, body);
+}
 
 export const AUTO_REVIEW_VERDICTS = ["valid", "invalid", "duplicate", "needs-info", "out-of-scope"] as const;
 export type AutoReviewVerdict = (typeof AUTO_REVIEW_VERDICTS)[number];

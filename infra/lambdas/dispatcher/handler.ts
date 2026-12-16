@@ -11,11 +11,12 @@ import { createHash } from "node:crypto";
 import { TransformStream } from "node:stream/web";
 import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
+import { hashRecordMarkdown } from "../../../checker/src/auto-review.ts";
 import { validateWitnessManifest } from "../../../checker/src/schema.ts";
 import type { NormalizedEvent } from "../webhook-ingest/core.ts";
 import {
   BOOT_GRACE_MIN, HOLD_MAX_SECONDS, JOB_TYPES, MAX_EVIDENCE_DIRS, SELFTESTS, TEST_EVIDENCE_DIRS, TEST_PR, TEST_SCENARIOS, TEST_SHA, evidenceDirs, inferObjectId, instanceKey, jobHoursUsed, jobId,
-  jobTypesFor, latestKey, runningCount, sourcesOf, utcDay, type JobRecord, type Market, type Selftest, type TestScenario, type TestSpec, type WitnessJobMeta,
+  jobTypesFor, latestKey, recordPathForObject, runningCount, sourcesOf, utcDay, type JobRecord, type Market, type Selftest, type TestScenario, type TestSpec, type WitnessJobMeta,
 } from "./jobs.ts";
 import type { CompareFile, DispatcherDeps, RunInstancesRequest } from "./ports.ts";
 
@@ -154,21 +155,13 @@ function named(name: string, msg: string): Error {
   return e;
 }
 
-/** Deterministic SHA-256 over the sorted non-removed PR files relevant to a job (plus commit SHA fallback). */
-export function computeJobContentHash(files: readonly CompareFile[], headSha: string, extraText?: string): string {
-  const h = createHash("sha256");
-  const sorted = files.filter((f) => f.status !== "removed").sort((a, b) => a.filename.localeCompare(b.filename));
-  for (const f of sorted) {
-    h.update(f.filename);
-    h.update("\0");
-    h.update(f.sha ?? headSha);
-    h.update("\n");
+/** Compute the exact `hashRecord` SHA-256 for a subject record's markdown text (matching API auto-review). */
+export function computeJobRecordHash(recordPath: string, rawMarkdown: string): string | undefined {
+  try {
+    return hashRecordMarkdown(recordPath, rawMarkdown);
+  } catch {
+    return undefined;
   }
-  if (extraText !== undefined) {
-    h.update("\0witness\0");
-    h.update(extraText);
-  }
-  return h.digest("hex");
 }
 
 /** CONTRACT §3 `job.json`. `instance_id` is the bare instance ID; the host agent refuses unknown keys. */
@@ -341,7 +334,6 @@ export class Dispatcher {
     const touchedPaths = touchedFiles.map((f) => f.filename);
     const objectId = inferObjectId(jobType, touchedPaths);
     let witness: WitnessJobMeta | undefined;
-    let witnessRaw: string | undefined;
     if (jobType === "harness-untrusted" && this.d.github.getFileText) {
       const witnessPath = evidence.map((d) => `${d}/witness.json`).find((p) => touchedPaths.includes(p));
       if (witnessPath) {
@@ -352,12 +344,20 @@ export class Dispatcher {
           const parsed = validateWitnessManifest(text, witnessPath);
           if (parsed.manifest) {
             witness = parsed.manifest;
-            witnessRaw = text;
           }
         }
       }
     }
-    const contentHash = touchedFiles.length > 0 ? computeJobContentHash(touchedFiles, pr.head_sha, witnessRaw) : undefined;
+    const recordPath = objectId ? recordPathForObject(objectId) : undefined;
+    let contentHash: string | undefined;
+    if (recordPath && this.d.github.getFileText) {
+      const recordText = yield* dispatchCall(() => this.d.github.getFileText!(recordPath, pr.head_sha)).pipe(
+        Effect.catch(() => Effect.succeed(undefined)),
+      );
+      if (typeof recordText === "string") {
+        contentHash = computeJobRecordHash(recordPath, recordText);
+      }
+    }
     const now = this.d.now();
     const job: JobRecord = existing && existing.kind === "job" ? existing : {
       kind: "job", job_id: id, pr: pr.number, head_sha: pr.head_sha, job_type: jobType, author_id: pr.author_id,

@@ -130,6 +130,14 @@ def run_lean_axiom_print(lean_dir: Path, files: list[Path]) -> list[dict]:
             env={**os.environ, "LAKE_NO_FETCH": "1"},
         )
         output = proc.stdout.decode("utf-8", errors="replace")
+        if proc.returncode != 0:
+            violations.append({
+                "file": str(f),
+                "line": 0,
+                "kind": "lean-check-failed",
+                "detail": f"lake env lean exited {proc.returncode}: {output.strip()[:200]}",
+            })
+            continue
         for m in PRINT_AXIOMS_RE.finditer(output):
             axioms = [a.strip() for a in m.group(1).split(",") if a.strip()]
             bad = [a for a in axioms if a not in STANDARD_AXIOMS]

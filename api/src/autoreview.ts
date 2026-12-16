@@ -22,7 +22,7 @@ import { join } from "node:path";
 import { Effect, Option, Result, Schema } from "effect";
 import { SqlClient } from "effect/sql";
 import {
-  classifyReviews, currentRound, designationEffect, isExecutionDeliverable, isSharedRecord, designationRequiresConfirmation, hasUnverifiedExecutionCaveat, isProofRelated, deriveFinding, deriveNodeStatus, envelope, parseAutoReviewOutput,
+  classifyReviews, computeRecordHash, currentRound, designationEffect, isExecutionDeliverable, isSharedRecord, designationRequiresConfirmation, hasUnverifiedExecutionCaveat, isProofRelated, deriveFinding, deriveNodeStatus, envelope, parseAutoReviewOutput,
   type AutoReviewAttestation, type AutoReviewJob, type AutoReviewKind, type AutoReviewSwarmReview, type CitationRef, type DeriveContext, type Designation, type FindingBundle, type RecordFile, type RepoContent, type ReviewFrontMatter, type Severity,
 } from "@shrincs/checker";
 import { attestationsForObject, hasLivePassingAttestation } from "./attestations.ts";
@@ -362,10 +362,10 @@ export function allDesignations(ctx: Ctx) {
 const recordHashes = new WeakMap<object, string>();
 
 /** Hash of one record. Remembered for records shared between content loads, which are frozen and keep their identity. */
-function hashRecord(r: RecordFile<unknown>): string {
+export function hashRecord(r: RecordFile<unknown>): string {
   const known = recordHashes.get(r);
   if (known !== undefined) return known;
-  const hash = createHash("sha256").update(JSON.stringify([r.path, r.data, r.body])).digest("hex");
+  const hash = computeRecordHash(r.path, r.data, r.body);
   if (isSharedRecord(r)) recordHashes.set(r, hash);
   return hash;
 }

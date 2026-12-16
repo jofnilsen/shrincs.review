@@ -943,7 +943,7 @@ class Agent:
         code, out, dropped, timed_out, dur = self.run_container(argv, ud["timeout_minutes"] * 60, log_cap)
         self.emit("container-exit", exit_code=code, timed_out=timed_out, duration_s=round(dur, 1),
                   log_bytes=len(out), log_dropped=dropped)
-        status = "passed" if code == 0 else "failed" if code == 1 else "error"
+        status = "passed" if code == 0 else "failed" if code == 1 else "skipped" if code == 6 else "error"
 
         self.stage = "report"
         head = (f"shrincs-agent {VERSION}: job {job['job_id']} on {self.iid} ({ud['job_type']}); "

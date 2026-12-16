@@ -113,11 +113,15 @@ export interface JobRecord {
   timeout_terminated_at?: string;
   /** Set by the collector once the check run was completed for `conclusion` (a redelivery re-completes until then). */
   check_completed_at?: string;
+  /** Bounded execution attestation payload persisted on settle so redeliveries can retry a failed API POST. */
+  attestation?: JobAttestationPayload;
+  /** Set by the collector once `execution.attested` was delivered to the Task API (a redelivery retries until then). */
+  attestation_sent_at?: string;
   /** `evidence_dirs` written to job.json (CONTRACT §3); copied to the on-demand re-run. */
   evidence_dirs?: string[];
   /** Subject record ID (`FND-*` | `PRF-*` | `TVS-*` | `ADP-*`) attested by this job. */
   object_id?: string;
-  /** Deterministic SHA-256 content hash of the finding/record + evidence/artifact files for attestation binding. */
+  /** Deterministic SHA-256 `hashRecord` content hash of the subject markdown record for attestation binding. */
   content_hash?: string;
   /** Optional validated `witness.json` metadata when present in the finding's evidence dir. */
   witness?: WitnessJobMeta;
@@ -125,6 +129,21 @@ export interface JobRecord {
   test?: TestSpec;
   /** DynamoDB TTL (epoch seconds). */
   expires_at: number;
+}
+
+export interface JobAttestationPayload {
+  type: "execution.attested";
+  delivery_key: string;
+  object: string;
+  content_hash: string;
+  job_type: string;
+  status: "passed" | "failed" | "skipped" | "timeout" | "error";
+  exit_code: number;
+  duration_s: number;
+  toolchain_digest: string | null;
+  log_excerpt: string;
+  check_url: string;
+  at: string;
 }
 
 export interface WitnessJobMeta {
@@ -215,6 +234,15 @@ const TVS_ID_RE = /^crosstest\/vectors\/(TVS-[0-9]{1,9})(?:\/|\.md$)/;
 const ADP_ID_RE = /^crosstest\/adapters\/(ADP-[0-9]{1,9})\//;
 const PRF_ID_RE = /^proofs\/registry\/(PRF-[0-9]{1,9})\.md$/;
 
+/** Canonical repo path for a subject record ID (`FND-*` | `TVS-*` | `ADP-*` | `PRF-*`). */
+export function recordPathForObject(objectId: string): string | undefined {
+  if (/^FND-[0-9]{1,9}$/.test(objectId)) return `findings/${objectId}/finding.md`;
+  if (/^TVS-[0-9]{1,9}$/.test(objectId)) return `crosstest/vectors/${objectId}.md`;
+  if (/^ADP-[0-9]{1,9}$/.test(objectId)) return `crosstest/adapters/${objectId}/${objectId}.md`;
+  if (/^PRF-[0-9]{1,9}$/.test(objectId)) return `proofs/registry/${objectId}.md`;
+  return undefined;
+}
+
 /** Infer the primary subject record ID (`FND-*` | `TVS-*` | `ADP-*` | `PRF-*`) from touched PR paths. */
 export function inferObjectId(jobType: string, paths: readonly string[]): string | undefined {
   const sorted = [...paths].sort();
@@ -233,12 +261,9 @@ export function inferObjectId(jobType: string, paths: readonly string[]): string
     return undefined;
   }
   if (jobType === "lean-build" || jobType === "rocq-build") {
+    // Only attest an explicit proof record (`PRF-*`): never fall back to an unrelated finding in the same PR.
     for (const p of sorted) {
       const m = PRF_ID_RE.exec(p);
-      if (m) return m[1];
-    }
-    for (const p of sorted) {
-      const m = FINDING_ID_RE.exec(p);
       if (m) return m[1];
     }
     return undefined;

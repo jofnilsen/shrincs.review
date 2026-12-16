@@ -54,7 +54,7 @@ export interface ExecutionAttestedPayload {
   object: string;
   content_hash: string;
   job_type: string;
-  status: "passed" | "failed" | "timeout" | "error";
+  status: "passed" | "failed" | "skipped" | "timeout" | "error";
   exit_code: number;
   duration_s: number;
   toolchain_digest: string | null;

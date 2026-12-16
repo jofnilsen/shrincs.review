@@ -393,6 +393,48 @@ describe("result-collector", () => {
       exit_code: -1,
     });
   });
+
+  it("retries failed attestation POST on the duplicate redelivery path without losing the attestation", async () => {
+    const hash = "c".repeat(64);
+    const enrichedManifest = manifest({ object_id: "TVS-000001", content_hash: hash, status: "skipped", exit_code: 6, job_type: "crosstest" });
+    const { c, deps, j, jobs, calls } = await setup(
+      job({ check_run_id: 93, object_id: "TVS-000001", content_hash: hash, job_type: "crosstest" }),
+      archive([["manifest.json", enrichedManifest], ["log.txt", Buffer.from("skipped dry-run\n")]]),
+    );
+    const emitted: Array<{ event: Record<string, unknown>; deliveryKey: string }> = [];
+    let failOnce = true;
+    deps.api = {
+      postEvent: async (event, deliveryKey) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("transient api outage");
+        }
+        emitted.push({ event: event as unknown as Record<string, unknown>, deliveryKey });
+      },
+    };
+    await expect(c.handle(s3Event())).rejects.toThrow("transient api outage");
+    expect(emitted).toHaveLength(0);
+    // Check run already completed with failure (never success for skipped); attestation_sent_at is still unset.
+    expect(calls.updated.at(-1)?.[1].conclusion).toBe("failure");
+    expect(jobs.job(j.job_id)?.attestation_sent_at).toBeUndefined();
+
+    // Redelivery hits the duplicate path and delivers the pending attestation.
+    expect(await c.handle(s3Event())).toEqual(["duplicate:attestation-sent"]);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]!.event).toMatchObject({
+      type: "execution.attested",
+      object: "TVS-000001",
+      content_hash: hash,
+      status: "skipped",
+      exit_code: 6,
+      check_url: "https://github.com/shrincsnet/shrincs.review/runs/93",
+    });
+    expect(jobs.job(j.job_id)?.attestation_sent_at).toBeDefined();
+
+    // Third redelivery is a pure no-op.
+    expect(await c.handle(s3Event())).toEqual(["duplicate"]);
+    expect(emitted).toHaveLength(1);
+  });
 });
 
 describe("result-collector main", () => {

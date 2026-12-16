@@ -1,9 +1,10 @@
 // Closed-loop execution witness runner attestations: SQLite migration, HMAC /internal/events ingestion,
 // deterministic audit replay, upsertDesignation prover_verified preservation, auto-review prompt injection,
 // and quarantine vs live mode clearance for proof-related findings and TVS-*/ADP-* deliverables.
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { buildAutoReviewPrompt, designationRequiresConfirmation } from "@shrincs/checker";
+import { buildAutoReviewPrompt, designationRequiresConfirmation, hashRecordMarkdown } from "@shrincs/checker";
 import { signInternalNow } from "@shrincs/checker/internal-hmac";
 import { allAudit } from "../src/audit.ts";
 import { allExecutionAttestations, attestationsForObject, recordExecutionAttestation } from "../src/attestations.ts";
@@ -297,8 +298,29 @@ describe("execution attestations (closed-loop runner fleet)", () => {
       unverified_execution: true, execution_verified: true,
     })).toBe(false);
 
-    // Schema version is at least 25.
+    // Real hashRecordMarkdown parity: dispatcher computes hashRecordMarkdown from the finding's raw markdown file
+    // and it MUST equal findingContentHash(bundle) in the API so attestations link without fake literal hashes.
+    const rawFindingMd = readFileSync(resolve(CONTENT, bundle.finding.path), "utf8");
+    const dispatchedHash = hashRecordMarkdown(bundle.finding.path, rawFindingMd);
+    expect(dispatchedHash).toBe(fHash);
+
+    // Skipped status (e.g., crosstest dry-run without pinned binaries) is recorded cleanly and NEVER clears gates even in live mode.
+    const tvsSkipHash = "e".repeat(64);
+    run(lEnv.ctx.db, `INSERT INTO auto_review_jobs (id, kind, object, content_hash, state, reserved_micros, created_at, updated_at)
+      VALUES ('ARJ-ltvs-skip', 'object', 'TVS-000002', ?, 'dispatched', 1000, ?, ?)`, tvsSkipHash, now, now);
+    applyResult(lEnv.ctx, {
+      job_id: "ARJ-ltvs-skip", ok: true, cost_micros: 10, model: "ergo-1.0", input_citations: [],
+      result: { verdict: "valid", severity: null, confidence: 0.9, citations: [], duplicate_of: null, reasoning: "Schema ok, but harness output could not be verified.", proof_related: false },
+    }, "l-tvs-skip");
+    recordExecutionAttestation(lEnv.ctx, {
+      type: "execution.attested", delivery_key: "exec-l-ct-skip", object: "TVS-000002", content_hash: tvsSkipHash,
+      job_type: "crosstest", status: "skipped", exit_code: 6, duration_s: 2, at: now,
+    }, "l-att-skip");
+    expect(designationLookup(lEnv.ctx)("TVS-000002")?.effect).toBe("provisional");
+    expect(designationLookup(lEnv.ctx)("TVS-000002")?.execution_verified).toBeUndefined();
+
+    // Schema version is at least 27 (v25 mirrors, v26 perf indexes, v27 execution_attestations).
     const v = get<{ version: number }>(lEnv.ctx.db, "SELECT version FROM schema_version");
-    expect(v?.version).toBeGreaterThanOrEqual(25);
+    expect(v?.version).toBeGreaterThanOrEqual(27);
   });
 });
