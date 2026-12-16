@@ -7,7 +7,7 @@ import Person from "../../components/Person.astro";
 import Time from "../../components/Time.astro";
 import UntrustedText from "../../components/UntrustedText.astro";
 import { errataList, implementerDossiers } from "../../lib/errata-data.ts";
-import { implementerFocus, loginOf, repo } from "../../lib/data.ts";
+import { implementerFocus, loginOf, nodeStatus, repo } from "../../lib/data.ts";
 import { plural } from "../../lib/format.ts";
 
 const dossierByFocus = new Map(implementerDossiers.map((d) => [d.focus_entry, d]));
@@ -76,6 +76,7 @@ const totalUnaddressed = errataList.reduce((s, p) => s + p.counts.unaddressed, 0
             </h3>
             <p class="errata-entry-summary verbatim">{d.summary}</p>
             <div class="errata-chips">
+              <StateLabel state={nodeStatus(d.id) ?? "draft"} />
               <span class="tag mono">Focus: {d.focus_entry}</span>
               {d.canonical_pins.map((pid) => (
                 <a href={`/errata/${pid}/`} class="tag mono">{pid} errata</a>
@@ -128,7 +129,7 @@ const totalUnaddressed = errataList.reduce((s, p) => s + p.counts.unaddressed, 0
                   </td>
                   <td><code>{x.entry.subject}</code></td>
                   <td>
-                    <StateLabel state={dos ? "accepted" : x.state} />
+                    <StateLabel state={dos ? (nodeStatus(dos.id) ?? "draft") : x.state} />
                     {x.task && <span class="mono"> {x.task}</span>}
                     {dos && (
                       <>

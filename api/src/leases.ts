@@ -41,7 +41,7 @@ import { QuestionMatchIndex, questionScopeOf } from "./question-match.ts";
 import { isMisalignmentTask, recordMisalignmentGuardrailRelease } from "./graveyard-mission.ts";
 import {
   FOCUS_FAMILY_RELAXATION_HOURS, FOCUS_SUFFIX, FOCUS_SYNTHESIS_SUFFIX,
-  isFocusLabTask, isFocusSymposiumTask, isFocusSynthesisTask, maybeSpawnFocusSynthesis,
+  isFocusLabTask, isFocusSymposiumTask, isFocusSynthesisTask, mergedFocusLabLeases,
 } from "./implementers.ts";
 import { suggestAlternatives } from "./issue-map.ts";
 import { isSourcing, replenish, sourcingProgress, sourcingRefusal } from "./replenish.ts";
@@ -406,7 +406,7 @@ export interface TaskWarning {
 }
 
 export function otherAnswerWarning(ctx: Ctx, t: TaskRow, l: LeaseRow): TaskWarning | null {
-  if (l.state !== "active" || isMisalignmentTask(t) || isFocusSymposiumTask(t)) return null;
+  if (l.state !== "active" || isMisalignmentTask(t) || isFocusLabTask(t)) return null;
   const isStrict = singleAnswerKinds(ctx).includes(t.kind);
   if (t.base_state !== "done" && !isStrict) return null;
   const { otherMerged, ownMerged } = runSqlRead(
@@ -928,7 +928,7 @@ export function duplicateWithheld(
 }
 
 export function isExclusiveLeaseTask(ctx: Ctx, t: Pick<TaskRow, "kind" | "synthetic" | "subject">): boolean {
-  return singleAnswerKinds(ctx).includes(t.kind) && !isMisalignmentTask(t) && !isFocusSymposiumTask(t);
+  return singleAnswerKinds(ctx).includes(t.kind) && !isMisalignmentTask(t) && !isFocusLabTask(t);
 }
 
 export function isCountedSelfPickTask(t: Pick<TaskRow, "kind" | "synthetic" | "subject">): boolean {
@@ -1009,6 +1009,7 @@ export function issueLease(ctx: Ctx, p: PersonRow, t: TaskRow, agent: AgentDecla
     // Active task window (ADR 0041): a backlog task is issued to nobody. Checked inside the inserting transaction.
     if (isBacklogged(ctx, fresh)) throw new ApiError("task-not-open", BACKLOG_REFUSAL);
     // Checked here, inside the transaction that inserts the lease, so next-task and claim both obey it.
+    checkOtherReservation(ctx, fresh, p.id, now);
     const why = withheld(ctx, fresh);
     if (why) throw withheldError(why);
     const dup = duplicateWithheld(ctx, fresh);
@@ -1339,10 +1340,13 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[],
       noteTrackExclusion(tracks, taskTrack, "slots-full");
       continue;
     }
-    // Strict issue rule (dispatch-5) + active 3-minute reservations: a task with a live reservation is never offered by next-task.
-    const why: Withheld | null = strict.reserved.has(t.id) && !isFocusLabTask(t)
+    // Strict issue rule (dispatch-5) + active 3-minute reservations: a task with no unreserved open slots is never offered by next-task.
+    const openSlots = t.slots === UNBOUNDED ? Number.POSITIVE_INFINITY : Math.max(0, t.slots - counts.active - counts.fulfilled);
+    const reservedCount = strict.reservedCounts.get(t.id) ?? 0;
+    const reservedOut = isFocusLabTask(t) ? reservedCount >= openSlots : strict.reserved.has(t.id);
+    const why: Withheld | null = reservedOut
       ? "in-progress"
-      : !strictSet.has(t.kind) || isMisalignmentTask(t) || isFocusSymposiumTask(t)
+      : !strictSet.has(t.kind) || isMisalignmentTask(t) || isFocusLabTask(t)
         ? null
         : strict.answered.has(t.id)
           ? "answered"
@@ -1401,7 +1405,7 @@ function rankCandidates(ctx: Ctx, p: PersonRow, cap: Capability, fams: string[],
       counts.active === 0 &&
       starvationMs !== null &&
       nowMs - lastActivityMs >= starvationMs;
-    const directed = launchOpen && directedMin !== null && t.priority >= directedMin && (!directedKinds || directedKinds.includes(t.kind)) && !answered.has(t.id) && !pending.has(t.id);
+    const directed = launchOpen && directedMin !== null && t.priority >= directedMin && (!directedKinds || directedKinds.includes(t.kind)) && (isFocusLabTask(t) || (!answered.has(t.id) && !pending.has(t.id)));
     // Classes: 0 high/critical finding review, 1 other finding review (priority 60),
     // 2 starved other review (statement-check/object-review idle with 0 active holders >= review_starvation_hours),
     // 3 directed question (>= 50), 4 other review, 5 newcomer track, 6 the rest (incl. bulk lead-research capped < 50),
@@ -2274,13 +2278,16 @@ export function workPacket(ctx: Ctx, l: LeaseRow): Record<string, unknown> {
               SELECT l.id AS lease_id, l.holder, l.agent, s.pr, s.pr_url, s.finding_id
               FROM leases l
               LEFT JOIN submissions s ON s.lease = l.id AND (s.closing = 1 OR s.finding_id IS NOT NULL)
-              WHERE l.task = ${fid} AND l.state = 'fulfilled'
+              LEFT JOIN prs p ON p.pr = s.pr
+              WHERE l.task = ${fid} AND l.state = 'fulfilled' AND (s.pr IS NULL OR COALESCE(p.state, 'open') != 'closed')
               ORDER BY l.slot, l.id, s.at`;
             return { focusTask: fid, labRows: rows };
           }),
         );
+        const mergedIds = focusTask ? new Set(mergedFocusLabLeases(ctx, focusTask).map((l) => l.id)) : new Set<string>();
         const byLease = new Map<string, { lease_id: string; holder: number; model: string; family: string; prs: { pr: number; url: string | null }[]; records: { id: string; path?: string }[] }>();
         for (const r of labRows) {
+          if (mergedIds.size > 0 && !mergedIds.has(r.lease_id)) continue;
           let entry = byLease.get(r.lease_id);
           if (!entry) {
             const ag = parseJson<AgentDeclaration>(r.agent, { model: "" } as AgentDeclaration);
@@ -3053,7 +3060,6 @@ export function linkSubmission(ctx: Ctx, actor: string, l: LeaseRow, body: Recor
       state = "fulfilled";
       const t = taskRow(ctx, l.task);
       if (t && isReviewKind(ctx, t.kind)) recordReviewHistory(ctx, l.holder, parseJson<number[]>(t.subject_authors, []), t.subject ?? t.id, nowIso, "lease");
-      if (t && isFocusLabTask(t)) maybeSpawnFocusSynthesis(ctx, t, requestId, actor);
     }
     return { lease: l.id, pr, state, receipt_time: receipt, claim_hash: hash, closing, ...(quick ? { flags: ["quick-submission"] } : {}), ...guardrail };
   });

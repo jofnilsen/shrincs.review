@@ -215,26 +215,84 @@ function collectLinkedIds(
   return [...out].sort();
 }
 
+interface ActivePinLookup {
+  byId: Map<string, PinFrontMatter>;
+  byRepoCommit: Map<string, PinFrontMatter[]>;
+  byKey: Map<string, PinFrontMatter>;
+  byRepo: Map<string, PinFrontMatter[]>;
+}
+
+function buildActivePinLookup(activePins: readonly PinFrontMatter[]): ActivePinLookup {
+  const byId = new Map<string, PinFrontMatter>();
+  const byRepoCommit = new Map<string, PinFrontMatter[]>();
+  const byKey = new Map<string, PinFrontMatter>();
+  const byRepo = new Map<string, PinFrontMatter[]>();
+  for (const p of activePins) {
+    byId.set(p.id, p);
+    byKey.set(p.key, p);
+    const rcKey = `${p.repo}\0${p.commit}`;
+    const rcList = byRepoCommit.get(rcKey);
+    if (rcList) rcList.push(p);
+    else byRepoCommit.set(rcKey, [p]);
+    const rList = byRepo.get(p.repo);
+    if (rList) rList.push(p);
+    else byRepo.set(p.repo, [p]);
+  }
+  return { byId, byRepoCommit, byKey, byRepo };
+}
+
+function pickBestActiveCandidate(candidates: readonly PinFrontMatter[], source: PinFrontMatter, path?: string): PinFrontMatter {
+  if (candidates.length === 1) return candidates[0]!;
+  const sameKey = candidates.find((c) => c.key === source.key);
+  if (sameKey) return sameKey;
+  if (path) {
+    const hasPath = candidates.find((c) => c.paths && Object.hasOwn(c.paths, path));
+    if (hasPath) return hasPath;
+  }
+  if (source.lane) {
+    const sameLane = candidates.find((c) => c.lane === source.lane);
+    if (sameLane) return sameLane;
+  }
+  return candidates[0]!;
+}
+
 function resolveCanonicalPin(
   pinId: string,
   pinMap: ReturnType<typeof buildPinMap>,
-  activeById: Map<string, PinFrontMatter>,
-  activeByKey: Map<string, PinFrontMatter>,
+  active: ActivePinLookup,
+  path?: string,
 ): { canonical: PinFrontMatter; source: PinFrontMatter | null; commitMatch: CommitMatch } | null {
-  const directActive = activeById.get(pinId);
+  const directActive = active.byId.get(pinId);
   if (directActive) {
     return { canonical: directActive, source: directActive, commitMatch: "exact-commit" };
   }
   const source = pinMap.get(pinId)?.data ?? null;
+  if (source) {
+    // 1. Exact (repo, commit) match takes priority over key so re-keyed pins (e.g. PIN-R1-bip-pr -> PIN-R4-bip)
+    //    map to the exact repository and commit.
+    const rcMatches = active.byRepoCommit.get(`${source.repo}\0${source.commit}`);
+    if (rcMatches && rcMatches.length > 0) {
+      const canonical = pickBestActiveCandidate(rcMatches, source, path);
+      return { canonical, source, commitMatch: "exact-commit" };
+    }
+  }
   const key = source?.key ?? pinKeyOf(pinId);
-  const canonical = activeByKey.get(key);
-  if (!canonical) return null;
-  const exact =
-    source !== null &&
-    source.key === canonical.key &&
-    source.repo === canonical.repo &&
-    source.commit === canonical.commit;
-  return { canonical, source, commitMatch: exact ? "exact-commit" : "older-commit" };
+  const byKey = active.byKey.get(key);
+  if (byKey && (!source || source.repo === byKey.repo)) {
+    const exact = source !== null && source.repo === byKey.repo && source.commit === byKey.commit;
+    return { canonical: byKey, source, commitMatch: exact ? "exact-commit" : "older-commit" };
+  }
+  if (source) {
+    // 2. If the historical pin's key moved to a different repo (e.g. PIN-R1-bip on SHRINCS/shrincs-bip vs
+    //    PIN-R4-bip on SHRINCS/bips), map to the active pin tracking the same repository (e.g. PIN-R4-bip-src).
+    const repoMatches = active.byRepo.get(source.repo);
+    if (repoMatches && repoMatches.length > 0) {
+      const canonical = pickBestActiveCandidate(repoMatches, source, path);
+      return { canonical, source, commitMatch: canonical.commit === source.commit ? "exact-commit" : "older-commit" };
+    }
+  }
+  if (!byKey) return null;
+  return { canonical: byKey, source, commitMatch: "older-commit" };
 }
 
 function commitsBehindBetween(
@@ -263,8 +321,7 @@ export function collectImplementerDossiers(
   activePins: readonly PinFrontMatter[],
 ): ErrataDossierSummary[] {
   const pinMap = buildPinMap(repo.pins.map((p) => p.data));
-  const activeById = new Map(activePins.map((p) => [p.id, p]));
-  const activeByKey = new Map(activePins.map((p) => [p.key, p]));
+  const activeLookup = buildActivePinLookup(activePins);
   const out: ErrataDossierSummary[] = [];
 
   for (const n of repo.nodes) {
@@ -275,14 +332,14 @@ export function collectImplementerDossiers(
       : [];
     const canonicalPins = new Set<string>();
     for (const pid of rawPins) {
-      const resolved = resolveCanonicalPin(pid, pinMap, activeById, activeByKey);
+      const resolved = resolveCanonicalPin(pid, pinMap, activeLookup);
       if (resolved) canonicalPins.add(resolved.canonical.id);
     }
     const sources = Array.isArray(d.sources) ? (d.sources as unknown[]).filter((x): x is string => typeof x === "string") : [];
     const targets = Array.isArray(d.targets) ? (d.targets as unknown[]).filter((x): x is string => typeof x === "string") : [];
     for (const t of targets) {
       if (t.startsWith("PIN-")) {
-        const resolved = resolveCanonicalPin(t, pinMap, activeById, activeByKey);
+        const resolved = resolveCanonicalPin(t, pinMap, activeLookup);
         if (resolved) canonicalPins.add(resolved.canonical.id);
       }
     }
@@ -311,8 +368,7 @@ export function buildErrataIndex(input: ErrataBuildInput): {
   dossiers: ErrataDossierSummary[];
 } {
   const pinMap = buildPinMap(input.repo.pins.map((p) => p.data));
-  const activeById = new Map(input.activePins.map((p) => [p.id, p]));
-  const activeByKey = new Map(input.activePins.map((p) => [p.key, p]));
+  const activeLookup = buildActivePinLookup(input.activePins);
   const dossiers = collectImplementerDossiers(input.repo, input.activePins);
   const dossiersByPin = new Map<string, ErrataDossierSummary[]>();
   for (const dos of dossiers) {
@@ -331,9 +387,10 @@ export function buildErrataIndex(input: ErrataBuildInput): {
 
   for (const f of input.findings) {
     const isAccepted = f.state === "accepted";
-    const isInReview = INCLUDED_IN_REVIEW_STATES.has(f.state) || Boolean(f.provisional);
+    const isInReview = INCLUDED_IN_REVIEW_STATES.has(f.state);
     if (!isAccepted && !isInReview) continue;
     if (!f.pins.length) continue;
+    const isProvisional = isInReview && Boolean(f.provisional);
 
     const fix = input.fixStatus(input.implementerEntriesFor(f.id));
     const vectors = collectLinkedIds(f.id, "TVS-", input.outgoing, input.backlinks);
@@ -347,7 +404,7 @@ export function buildErrataIndex(input: ErrataBuildInput): {
 
     for (const ref of f.pins) {
       if (!ref?.pin || !ref?.path) continue;
-      const resolved = resolveCanonicalPin(ref.pin, pinMap, activeById, activeByKey);
+      const resolved = resolveCanonicalPin(ref.pin, pinMap, activeLookup, ref.path);
       if (!resolved) continue;
 
       const { canonical, source, commitMatch } = resolved;
@@ -366,7 +423,7 @@ export function buildErrataIndex(input: ErrataBuildInput): {
         plain_title: f.plainTitle ?? null,
         summary,
         state: f.state,
-        provisional: Boolean(f.provisional),
+        provisional: isProvisional,
         is_accepted: isAccepted,
         severity,
         verified_severity: f.verified,

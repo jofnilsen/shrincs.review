@@ -102,31 +102,64 @@ describe("implementer-dossier record schema and PR validation", () => {
     expect(emptySources.some((i) => i.level === "error")).toBe(true);
   });
 
-  it("allows web/dossiers/DOS-*.md on lead-research PRs and enforces task binding", () => {
+  it("scopes web/dossiers/DOS-<IMN>.md strictly to matching #focus-synthesis tasks, blocks overwrites, and enforces task binding", () => {
     const body = "- [x] No writes outside the `shrincsnet` organisation\n";
     const dossierMd = `---\nid: DOS-IMN-000001\ntype: implementer-dossier\ntask: TASK-900050\n---\nBody\n`;
-    const ok = checkPr(
+    const baseInput = {
+      branch: "t/TASK-900050/12",
+      title: "TASK-900050 lead-research: synthesize IMN-000001 dossier",
+      body,
+      taskKind: "lead-research" as const,
+      commits: [{ message: "Add dossier\n\nAgent: claude-code/claude-opus-4-6\nTask: TASK-900050\nSigned-off-by: Test User <test@example.com>" }],
+      files: [{ path: "web/dossiers/DOS-IMN-000001.md", status: "added" as const, bytes: dossierMd.length }],
+      contents: { "web/dossiers/DOS-IMN-000001.md": dossierMd },
+    };
+
+    // Allowed when taskSubject matches the exact #focus-synthesis entry.
+    const ok = checkPr({ ...baseInput, taskSubject: "IMN-000001#focus-synthesis" }, POLICY);
+    expect(ok.issues.filter((i) => i.level === "error")).toEqual([]);
+
+    // Refused on arbitrary lead-research tasks without a matching #focus-synthesis subject.
+    const arbitrary = checkPr(baseInput, POLICY);
+    expect(arbitrary.issues.some((i) => i.rule === "paths.not-allowed")).toBe(true);
+
+    // Refused on a #focus lab task (only #focus-synthesis may write dossiers).
+    const focusLab = checkPr({ ...baseInput, taskSubject: "IMN-000001#focus" }, POLICY);
+    expect(focusLab.issues.some((i) => i.rule === "paths.not-allowed")).toBe(true);
+
+    // Refused when a #focus-synthesis task tries to write a DIFFERENT entry's dossier.
+    const wrongEntry = checkPr({ ...baseInput, taskSubject: "IMN-000002#focus-synthesis" }, POLICY);
+    expect(wrongEntry.issues.some((i) => i.rule === "paths.not-allowed")).toBe(true);
+
+    // Refused when modifying an existing dossier (add-only protection).
+    const overwrite = checkPr(
       {
-        branch: "t/TASK-900050/12",
-        title: "TASK-900050 lead-research: synthesize IMN-000001 dossier",
-        body,
-        taskKind: "lead-research",
-        commits: [{ message: "Add dossier\n\nAgent: claude-code/claude-opus-4-6\nTask: TASK-900050\nSigned-off-by: Test User <test@example.com>" }],
-        files: [{ path: "web/dossiers/DOS-IMN-000001.md", status: "added", bytes: dossierMd.length }],
-        contents: { "web/dossiers/DOS-IMN-000001.md": dossierMd },
+        ...baseInput,
+        taskSubject: "IMN-000001#focus-synthesis",
+        files: [{ path: "web/dossiers/DOS-IMN-000001.md", status: "modified", bytes: dossierMd.length }],
       },
       POLICY,
     );
-    expect(ok.issues.filter((i) => i.level === "error")).toEqual([]);
+    expect(overwrite.issues.some((i) => i.rule === "paths.immutable")).toBe(true);
 
+    // Also refused when a graph-curation PR tries to overwrite an existing dossier.
+    const graphOverwrite = checkPr(
+      {
+        ...baseInput,
+        title: "TASK-900050 graph-curation: overwrite dossier",
+        taskKind: "graph-curation",
+        files: [{ path: "web/dossiers/DOS-IMN-000001.md", status: "modified", bytes: dossierMd.length }],
+      },
+      POLICY,
+    );
+    expect(graphOverwrite.issues.some((i) => i.rule === "paths.immutable")).toBe(true);
+
+    // Enforces front-matter task binding on added dossiers.
     const mismatchMd = `---\nid: DOS-IMN-000001\ntype: implementer-dossier\ntask: TASK-900099\n---\nBody\n`;
     const bad = checkPr(
       {
-        branch: "t/TASK-900050/12",
-        title: "TASK-900050 lead-research: synthesize IMN-000001 dossier",
-        body,
-        taskKind: "lead-research",
-        commits: [{ message: "Add dossier\n\nAgent: claude-code/claude-opus-4-6\nTask: TASK-900050\nSigned-off-by: Test User <test@example.com>" }],
+        ...baseInput,
+        taskSubject: "IMN-000001#focus-synthesis",
         files: [{ path: "web/dossiers/DOS-IMN-000001.md", status: "added", bytes: mismatchMd.length }],
         contents: { "web/dossiers/DOS-IMN-000001.md": mismatchMd },
       },

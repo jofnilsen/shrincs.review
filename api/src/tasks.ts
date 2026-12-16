@@ -1910,7 +1910,21 @@ export function withheld(
     return reservedByOther ? "in-progress" : null;
   }
   const row = t.synthetic !== undefined ? t : taskRow(ctx, t.id);
-  if (isMisalignmentTask(row) || isFocusSymposiumTask(row)) return null;
+  if (isMisalignmentTask(row)) return null;
+  if (isFocusLabTask(row)) {
+    const full = row && "slots" in row && row.slots !== undefined ? row : taskRow(ctx, t.id);
+    const slots = Number(full?.slots ?? 0);
+    if (slots === UNBOUNDED) return null;
+    const counts = slotCounts(ctx, t.id);
+    const openSlots = Math.max(0, slots - counts.active - counts.fulfilled);
+    const reservedCount = readOne<{ n: number }>(
+      ctx.db,
+      (sql) => sql`SELECT COUNT(*) AS n FROM lease_reservations
+        WHERE task = ${t.id} AND state = 'pending' AND expires_at > ${nowIso}
+          AND (${excludeHolder} < 0 OR holder != ${excludeHolder})`,
+    )?.n ?? 0;
+    return reservedCount >= openSlots ? "in-progress" : null;
+  }
   if (answerOf(ctx, t) !== null) return "answered";
   if (readOne<{ x: number }>(
     ctx.db,
@@ -1934,18 +1948,21 @@ export function withheld(
 export function withheldSets(
   ctx: Ctx,
   pre?: { answered: Set<string>; pending: Set<string> },
-): { answered: Set<string>; inReview: Set<string>; held: Set<string>; reserved: Set<string> } {
+): { answered: Set<string>; inReview: Set<string>; held: Set<string>; reserved: Set<string>; reservedCounts: Map<string, number> } {
   const { answered, pending } = pre ?? answeredOrPendingTaskIds(ctx);
   const nowIso = iso(ctx.now());
   const held = new Set(readAll<{ task: string }>(ctx.db, (sql) => sql`SELECT DISTINCT task FROM leases WHERE state = 'active'`).map((r) => r.task));
-  const reserved = new Set(
-    readAll<{ task: string }>(
-      ctx.db,
-      (sql) => sql`SELECT DISTINCT task FROM lease_reservations WHERE state = 'pending' AND expires_at > ${nowIso}`,
-    ).map((r) => r.task),
-  );
-  for (const tid of reserved) held.add(tid);
-  return { answered, inReview: pending, held, reserved };
+  const reserved = new Set<string>();
+  const reservedCounts = new Map<string, number>();
+  for (const r of readAll<{ task: string; n: number }>(
+    ctx.db,
+    (sql) => sql`SELECT task, COUNT(*) AS n FROM lease_reservations WHERE state = 'pending' AND expires_at > ${nowIso} GROUP BY task`,
+  )) {
+    reserved.add(r.task);
+    reservedCounts.set(r.task, r.n);
+    held.add(r.task);
+  }
+  return { answered, inReview: pending, held, reserved, reservedCounts };
 }
 
 /** Direct human-asked swarm questions (`ASK-*#question` not produced by a `#sourcing` batch). */
@@ -2084,7 +2101,10 @@ export function settleAnswered(
   opts: { duplicateMatch?: string | null } = {},
 ): "retired" | "reopened" | null {
   const t = taskRow(ctx, taskId);
-  if (!t || !answerableKinds(ctx).includes(t.kind) || isMisalignmentTask(t) || isFocusSymposiumTask(t)) return null;
+  if (!t || !answerableKinds(ctx).includes(t.kind) || isMisalignmentTask(t)) return null;
+  if (isFocusLabTask(t)) {
+    return maybeSpawnFocusSynthesis(ctx, t, requestId, actor) ? "retired" : null;
+  }
   const ans = answerOf(ctx, t);
   if (ans) noteAnsweredDuplicate(ctx, t);
   const now = iso(ctx.now());
@@ -2378,7 +2398,7 @@ function publicTaskWithheld(
   guardrailHeld?: ReadonlySet<string>,
 ): PublicWithheld | null {
   let withheldReason: PublicWithheld | null = null;
-  if (state === "open" && !isMisalignmentTask(t) && !isFocusSymposiumTask(t)) {
+  if (state === "open" && !isMisalignmentTask(t) && !isFocusLabTask(t)) {
     if (strict) {
       if (strict.strictSet.has(t.kind)) {
         withheldReason = strict.sets.answered.has(t.id)

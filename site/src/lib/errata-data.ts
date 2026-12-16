@@ -41,7 +41,8 @@ const errataFindings: ErrataFindingInput[] = findings
     const fd = f.bundle!.finding.data;
     const note = readingNotes.get(f.id);
     const des = f.outcome?.designation;
-    const provisional = Boolean(des && des.effect === "provisional" && !des.confirmed);
+    const isPendingState = ["in-review", "contested", "escalated-review", "maintainer-decision", "reopened"].includes(f.state);
+    const provisional = isPendingState && Boolean(des && des.effect === "provisional" && !des.confirmed);
     return {
       id: f.id,
       title: f.title,

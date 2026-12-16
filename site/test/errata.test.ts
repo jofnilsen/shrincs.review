@@ -225,4 +225,95 @@ describe("site/src/lib/errata.ts", () => {
     expect(sampleErrataPins(fakePins).map((p) => p.pin.key)).toEqual(["bip", "libshrincs", "net-node", "net-wallet"]);
     expect(sampleErrataPins(fakePins.slice(0, 3)).map((p) => p.pin.key)).toEqual(["alpha", "beta", "bip"]);
   });
+
+  it("matches active pins by (repo, commit) first and maps re-keyed repos accurately (PIN-R1-bip-pr -> PIN-R4-bip, PIN-R1-bip -> PIN-R4-bip-src)", () => {
+    const bipsCommit = "7bfbd444c4dd8b3899413509b4c0fec5a5c3a1de";
+    const shrincsR1Commit = "4a01ad55578d83931ffa4b29f6a8931691725a12";
+    const shrincsR4Commit = "aba7b302fbd97059a52f06c3feb2acde9d3f56e0";
+
+    const pR4Bip = pin({ id: "PIN-R4-bip", key: "bip", baseline: "R4", repo: "SHRINCS/bips", commit: bipsCommit, lane: "spec" });
+    const pR4BipSrc = pin({ id: "PIN-R4-bip-src", key: "bip-src", baseline: "R4", repo: "SHRINCS/shrincs-bip", commit: shrincsR4Commit, lane: "spec" });
+    const pR4BipImpl = pin({ id: "PIN-R4-bip-impl", key: "bip-impl", baseline: "R4", repo: "SHRINCS/shrincs-bip", commit: shrincsR4Commit, lane: "as-deployed" });
+    const pR1BipPr = pin({ id: "PIN-R1-bip-pr", key: "bip-pr", baseline: "R1", repo: "SHRINCS/bips", commit: bipsCommit, lane: "spec" });
+    const pR1Bip = pin({ id: "PIN-R1-bip", key: "bip", baseline: "R1", repo: "SHRINCS/shrincs-bip", commit: shrincsR1Commit, lane: "spec" });
+
+    const allPins = [pR4Bip, pR4BipSrc, pR4BipImpl, pR1BipPr, pR1Bip].map((data) => ({
+      path: `baseline/${data.baseline}/${data.id}.md`,
+      data,
+      body: "",
+    }));
+
+    const findings: ErrataFindingInput[] = [
+      {
+        id: "FND-000101",
+        title: "Finding against PIN-R1-bip-pr (SHRINCS/bips exact commit)",
+        finding_type: "ambiguity",
+        state: "accepted",
+        claimed: "medium",
+        verified: "medium",
+        pins: [{ pin: "PIN-R1-bip-pr", path: "bip-XXXX.md", lines: "10-20" }],
+        targets: ["PIN-R1-bip-pr"],
+        evidence: [],
+      },
+      {
+        id: "FND-000102",
+        title: "Finding against PIN-R1-bip (SHRINCS/shrincs-bip drafting repo)",
+        finding_type: "ambiguity",
+        state: "accepted",
+        claimed: "medium",
+        verified: "medium",
+        pins: [{ pin: "PIN-R1-bip", path: "SHRINCS.md", lines: "30-40" }],
+        targets: ["PIN-R1-bip"],
+        evidence: [],
+      },
+    ];
+
+    const idx = buildErrataIndex({
+      repo: { baselineCurrent: "R4", pins: allPins, nodes: [] },
+      activePins: [pR4Bip, pR4BipSrc, pR4BipImpl],
+      findings,
+      outgoing: () => new Map(),
+      backlinks: () => new Map(),
+      implementerEntriesFor: () => [],
+      fixStatus: () => "reported",
+    });
+
+    const r4Bip = idx.byPin.get("PIN-R4-bip")!;
+    expect(r4Bip.files.flatMap((f) => f.entries).map((e) => [e.id, e.commit_match])).toEqual([
+      ["FND-000101", "exact-commit"],
+    ]);
+
+    const r4BipSrc = idx.byPin.get("PIN-R4-bip-src")!;
+    expect(r4BipSrc.files.flatMap((f) => f.entries).map((e) => [e.id, e.commit_match])).toEqual([
+      ["FND-000102", "older-commit"],
+    ]);
+  });
+
+  it("filters out decided and withdrawn findings even when carrying an unconfirmed provisional flag", () => {
+    const pR4Bip = pin({ id: "PIN-R4-bip", key: "bip", baseline: "R4", repo: "SHRINCS/bips", commit: "a".repeat(40) });
+    const allPins = [{ path: "baseline/R4/PIN-R4-bip.md", data: pR4Bip, body: "" }];
+    const findings: ErrataFindingInput[] = [
+      { id: "FND-000201", title: "Refuted with provisional flag", finding_type: "sec", state: "refuted", claimed: "high", verified: null, provisional: true, pins: [{ pin: "PIN-R4-bip", path: "bip.md", lines: "1-2" }], targets: [], evidence: [] },
+      { id: "FND-000202", title: "Withdrawn with provisional flag", finding_type: "sec", state: "withdrawn", claimed: "high", verified: null, provisional: true, pins: [{ pin: "PIN-R4-bip", path: "bip.md", lines: "3-4" }], targets: [], evidence: [] },
+      { id: "FND-000203", title: "Duplicate with provisional flag", finding_type: "sec", state: "duplicate", claimed: "high", verified: null, provisional: true, pins: [{ pin: "PIN-R4-bip", path: "bip.md", lines: "5-6" }], targets: [], evidence: [] },
+      { id: "FND-000204", title: "Accepted with stale provisional flag", finding_type: "sec", state: "accepted", claimed: "high", verified: "high", provisional: true, pins: [{ pin: "PIN-R4-bip", path: "bip.md", lines: "7-8" }], targets: [], evidence: [] },
+      { id: "FND-000205", title: "In-review provisional finding", finding_type: "sec", state: "in-review", claimed: "high", verified: null, provisional: true, pins: [{ pin: "PIN-R4-bip", path: "bip.md", lines: "9-10" }], targets: [], evidence: [] },
+    ];
+
+    const idx = buildErrataIndex({
+      repo: { baselineCurrent: "R4", pins: allPins, nodes: [] },
+      activePins: [pR4Bip],
+      findings,
+      outgoing: () => new Map(),
+      backlinks: () => new Map(),
+      implementerEntriesFor: () => [],
+      fixStatus: () => "reported",
+    });
+
+    const entries = idx.byPin.get("PIN-R4-bip")!.files[0]!.entries;
+    expect(entries.map((e) => [e.id, e.state, e.provisional])).toEqual([
+      ["FND-000204", "accepted", false],
+      ["FND-000205", "in-review", true],
+    ]);
+  });
 });

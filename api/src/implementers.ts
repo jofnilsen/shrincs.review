@@ -567,9 +567,11 @@ function focusSynthesisSpec(
   ctx: Ctx,
   entry: Pick<EntryRow, "id" | "author" | "link">,
   focusTask: Pick<TaskRow, "id" | "targets" | "baseline">,
+  labHolders: readonly number[] = [],
   restore?: SynthSpec["restore"],
 ): SynthSpec {
   const targets = parseJson<string[]>(focusTask.targets, entry.link ? entry.link.split(",").filter(Boolean) : []);
+  const excludedAuthors = [...new Set([entry.author, ...labHolders])];
   return {
     restore,
     kind: "lead-research",
@@ -580,15 +582,21 @@ function focusSynthesisSpec(
     badgeSlots: 0,
     minTier: "T1",
     track: "general",
-    authors: [entry.author],
+    authors: excludedAuthors,
     severity: null,
     targets,
     baseline: focusTask.baseline || ctx.repo?.baselineCurrent || "R4",
     priority: FOCUS_SYNTHESIS_PRIORITY,
     parentTask: focusTask.id,
-    scope: `Adversarial synthesis for implementer focus symposium ${entry.id} (parent task ${focusTask.id}). Cross-check all 3 independent lab deliverables listed in your work packet: verify every bound, line citation, and assumption, reconcile agreements vs contradictions, and write an Implementer Dossier at web/dossiers/DOS-${entry.id}.md (type: implementer-dossier, focus_entry: ${entry.id}, sources: [<lab record IDs>], task: "<TASK-id>", links: [{ type: "about", target: "${entry.id}" }]). The implementer who asked cannot claim this task.`,
+    scope: `Adversarial synthesis for implementer focus symposium ${entry.id} (parent task ${focusTask.id}). Cross-check all 3 independent lab deliverables listed in your work packet: verify every bound, line citation, and assumption, reconcile agreements vs contradictions, and write an Implementer Dossier at web/dossiers/DOS-${entry.id}.md (type: implementer-dossier, focus_entry: ${entry.id}, sources: [<lab record IDs>], task: "<TASK-id>", links: [{ type: "about", target: "${entry.id}" }]). Neither the implementer who asked nor the 3 lab contributors can claim this task.`,
     deliverable: `An Implementer Dossier (web/dossiers/DOS-${entry.id}.md) cross-checking the 3 lab deliverables and synthesizing verified agreements, contradictions, and actionable errata`,
     unwindowed: true,
+    audit: {
+      parent_task: focusTask.id,
+      subject_authors: excludedAuthors,
+      targets,
+      baseline: focusTask.baseline || ctx.repo?.baselineCurrent || "R4",
+    },
   };
 }
 
@@ -617,17 +625,89 @@ export function restoreFocusSynthesisTask(ctx: Ctx, taskId: string, data: Record
     targets: JSON.stringify(Array.isArray(data.targets) ? data.targets : (entry.link ? entry.link.split(",").filter(Boolean) : [])),
     baseline: String(data.baseline ?? ctx.repo?.baselineCurrent ?? "R4"),
   };
+  const auditedAuthors = Array.isArray(data.subject_authors)
+    ? (data.subject_authors as unknown[]).filter((a): a is number => typeof a === "number" && Number.isInteger(a))
+    : null;
+  const labHolders = auditedAuthors
+    ? auditedAuthors.filter((a) => a !== entry.author)
+    : parent.id
+      ? runSqlRead(
+          ctx.db,
+          Effect.gen(function* () {
+            const sql = yield* SqlClient.SqlClient;
+            return yield* sql<{ holder: number }>`SELECT holder FROM leases WHERE task = ${parent.id} AND state = 'fulfilled' ORDER BY slot, id`;
+          }),
+        ).map((r) => r.holder)
+      : [];
   ensureSynthetic(
     ctx,
-    focusSynthesisSpec(ctx, entry, parent, { id: taskId, available_at: String(data.available_at ?? iso(ctx.now())) }),
+    focusSynthesisSpec(ctx, entry, parent, labHolders, { id: taskId, available_at: String(data.available_at ?? iso(ctx.now())) }),
     "rebuild",
     "system:rebuild",
   );
 }
 
 /**
- * When an `IMN-xxxxxx#focus` symposium task reaches `fulfilled >= 3` lab leases, auto-spawn its 1-slot priority-96
- * adversarial synthesizer task (`IMN-xxxxxx#focus-synthesis`) and retire the `#focus` task cleanly. Idempotent.
+ * Fulfilled lab leases of an `IMN-xxxxxx#focus` task whose deliverable has actually merged (either via a merged PR
+ * recorded in `prs` or via a merged repo record in `ctx.repo`), and that have no remaining open PR.
+ */
+export function mergedFocusLabLeases(ctx: Ctx, focusTaskId: string): { id: string; holder: number }[] {
+  const { fulfilled, mergedInDb, openInDb } = runSqlRead(
+    ctx.db,
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const fulfilledRows = yield* sql<{ id: string; holder: number }>`
+        SELECT id, holder FROM leases WHERE task = ${focusTaskId} AND state = 'fulfilled' ORDER BY slot, id`;
+      const mergedRows = yield* sql<{ id: string }>`
+        SELECT l.id FROM leases l
+        WHERE l.task = ${focusTaskId} AND l.state = 'fulfilled' AND (
+          EXISTS (
+            SELECT 1 FROM submissions s JOIN prs p ON p.pr = s.pr
+            WHERE s.lease = l.id AND (s.closing = 1 OR s.finding_id IS NOT NULL) AND p.state = 'merged'
+          )
+          OR EXISTS (
+            SELECT 1 FROM prs p WHERE p.lease = l.id AND p.state = 'merged'
+          )
+        )`;
+      const openRows = yield* sql<{ id: string }>`
+        SELECT l.id FROM leases l
+        WHERE l.task = ${focusTaskId} AND l.state = 'fulfilled' AND (
+          EXISTS (
+            SELECT 1 FROM submissions s JOIN prs p ON p.pr = s.pr
+            WHERE s.lease = l.id AND p.state = 'open'
+          )
+          OR EXISTS (
+            SELECT 1 FROM prs p WHERE p.lease = l.id AND p.state = 'open'
+          )
+        )`;
+      return {
+        fulfilled: fulfilledRows,
+        mergedInDb: new Set(mergedRows.map((r) => r.id)),
+        openInDb: new Set(openRows.map((r) => r.id)),
+      };
+    }),
+  );
+  if (fulfilled.length === 0) return [];
+  const mergedInRepo = new Set<string>();
+  if (ctx.repo) {
+    const matchesTask = (data: { task?: unknown }) => !data.task || String(data.task) === focusTaskId;
+    for (const b of ctx.repo.findings) {
+      if (!b.withdrawal && matchesTask(b.finding.data) && typeof b.finding.data.lease === "string") mergedInRepo.add(b.finding.data.lease);
+    }
+    for (const g of ctx.repo.graveyard) {
+      if (matchesTask(g.data) && typeof g.data.lease === "string") mergedInRepo.add(g.data.lease);
+    }
+    for (const c of ctx.repo.coverage) {
+      if (matchesTask(c.data) && typeof c.data.lease === "string") mergedInRepo.add(c.data.lease);
+    }
+  }
+  return fulfilled.filter((l) => (mergedInDb.has(l.id) || mergedInRepo.has(l.id)) && !openInDb.has(l.id));
+}
+
+/**
+ * When an `IMN-xxxxxx#focus` symposium task reaches `>= 3` merged lab deliverables, auto-spawn its 1-slot priority-96
+ * adversarial synthesizer task (`IMN-xxxxxx#focus-synthesis`) excluding the asker and all 3 lab holders, and retire the
+ * `#focus` task cleanly. Idempotent.
  */
 export function maybeSpawnFocusSynthesis(
   ctx: Ctx,
@@ -638,20 +718,21 @@ export function maybeSpawnFocusSynthesis(
   if (!isFocusLabTask(focusTask) || !focusTask.subject) return null;
   const entryId = focusTask.subject.slice(0, -FOCUS_SUFFIX.length);
   const synthSubject = `${entryId}${FOCUS_SYNTHESIS_SUFFIX}`;
-  const { fulfilledLeases, existingSynth, entry } = runSqlRead(
+  const mergedLeases = mergedFocusLabLeases(ctx, focusTask.id);
+  const { existingSynth, entry } = runSqlRead(
     ctx.db,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      const fulfilled = yield* sql<{ id: string }>`SELECT id FROM leases WHERE task = ${focusTask.id} AND state = 'fulfilled' ORDER BY slot, id`;
       const synthRows = yield* sql<{ id: string }>`SELECT id FROM tasks WHERE synthetic = 1 AND subject = ${synthSubject} LIMIT 1`;
       const entryRows = yield* sql<EntryRow>`SELECT * FROM implementer_entries WHERE id = ${entryId} AND kind = 'focus' LIMIT 1`;
-      return { fulfilledLeases: fulfilled, existingSynth: synthRows[0]?.id ?? null, entry: entryRows[0] ?? null };
+      return { existingSynth: synthRows[0]?.id ?? null, entry: entryRows[0] ?? null };
     }),
   );
-  if (fulfilledLeases.length < FOCUS_SYMPOSIUM_SLOTS || !entry) return null;
+  if (mergedLeases.length < FOCUS_SYMPOSIUM_SLOTS || !entry) return null;
+  const labHolders = mergedLeases.map((l) => l.holder);
   let synthId = existingSynth;
   if (!synthId) {
-    ensureSynthetic(ctx, focusSynthesisSpec(ctx, entry, focusTask), requestId, actor);
+    ensureSynthetic(ctx, focusSynthesisSpec(ctx, entry, focusTask, labHolders), requestId, actor);
     synthId = runSqlRead(
       ctx.db,
       Effect.gen(function* () {
@@ -682,7 +763,8 @@ export function maybeSpawnFocusSynthesis(
       data: {
         focus_entry: entryId,
         synthesis_task: synthId,
-        fulfilled_leases: fulfilledLeases.map((l) => l.id),
+        merged_leases: mergedLeases.map((l) => l.id),
+        lab_holders: labHolders,
       },
     });
   }
@@ -1153,8 +1235,8 @@ export function parseWatchFilter(query: URLSearchParams, format: "json" | "rss" 
       throw new ApiError("invalid-input", `limit: integer 1..${WATCH_MAX_LIMIT}`);
     }
     filter.limit = n;
-  } else {
-    filter.limit = format === "rss" ? WATCH_DEFAULT_RSS_LIMIT : WATCH_DEFAULT_JSON_LIMIT;
+  } else if (format === "rss") {
+    filter.limit = WATCH_DEFAULT_RSS_LIMIT;
   }
   const rawCursor = query.get("cursor");
   if (rawCursor !== null && rawCursor.trim() !== "") {
@@ -1196,7 +1278,8 @@ export function watchItems(ctx: Ctx, scope: string[], filter: WatchFilter = {}):
 
     const outcome = dctx ? deriveFinding(b, dctx) : null;
     const state = outcome?.state ?? "in-review";
-    const provisional = Boolean(outcome?.designation?.effect === "provisional" && !outcome.designation.confirmed);
+    const isPendingState = ["in-review", "contested", "escalated-review", "maintainer-decision", "reopened"].includes(state);
+    const provisional = isPendingState && Boolean(outcome?.designation?.effect === "provisional" && !outcome.designation.confirmed);
     const severity: Severity = outcome?.verified_severity ?? f.claimed_severity;
     const findingFix = fixStatus(entriesBySubject.get(f.id) ?? []);
 
@@ -1307,6 +1390,13 @@ export function watchItems(ctx: Ctx, scope: string[], filter: WatchFilter = {}):
 
 export function paginateWatchItems(items: readonly WatchItem[], filter: Pick<WatchFilter, "limit" | "cursor"> = {}): WatchPage {
   const total_matching = items.length;
+  if (filter.limit === undefined && !filter.cursor) {
+    return {
+      items: [...items],
+      next_cursor: null,
+      total_matching,
+    };
+  }
   let start = 0;
   if (filter.cursor) {
     const cur = decodeWatchCursor(filter.cursor);
@@ -1361,7 +1451,7 @@ export function readIndex() {
       fix_status: "Optional fix status filter (reported | implementer-context | addressed-upstream | verified-fixed)",
       pin: "Optional exact pin ID (PIN-R4-libshrincs) or pin key (libshrincs)",
       kinds: "Optional comma-separated item kinds (finding,review,implementer,intake,dossier)",
-      limit: "Optional page size 1..200 (default 50 for json, 200 for rss)",
+      limit: "Optional page size 1..200 (omitted returns all matching items for json; default 200 for rss; defaults to 50 when cursor is set without limit)",
       cursor: "Optional opaque base64url pagination cursor returned as next_cursor in json responses",
     },
     never: ["secrets", "the platform's private vulnerability reports", "contributors' private fields (emails, address hashes)"],

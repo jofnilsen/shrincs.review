@@ -607,17 +607,48 @@ describe("3-lab implementer symposium (#focus & #focus-synthesis)", () => {
     const pkt3 = await j(await env.req("POST", "/api/v1/leases/claim", { token: lab3, body: { task: focusTaskId, agent: labAgent("gemini-3-pro") } }));
     expect(pkt3.lease.slot).toBe(3);
 
-    // Fulfill slot 2 and slot 3 -> reaches fulfilled === 3 -> retires #focus and auto-spawns #focus-synthesis!
+    // Submitting all 3 PRs (fulfilled === 3) MUST NOT spawn #focus-synthesis before all 3 deliverables actually merge!
     await env.req("POST", `/api/v1/leases/${pkt2.lease.id}/submissions`, {
       token: lab2,
       body: { pr: 902, pr_url: "https://github.com/shrincsnet/shrincs.review/pull/902", closing: true },
     });
-    expect(taskRow(env.ctx, focusTaskId)?.base_state).toBe("open");
-
     await env.req("POST", `/api/v1/leases/${pkt3.lease.id}/submissions`, {
       token: lab3,
       body: { pr: 903, pr_url: "https://github.com/shrincsnet/shrincs.review/pull/903", closing: true },
     });
+    expect(taskRow(env.ctx, focusTaskId)?.base_state).toBe("open");
+    expect(
+      env.ctx.db.prepare("SELECT id FROM tasks WHERE synthetic = 1 AND subject = ?").get(`${focusEntryId}#focus-synthesis`),
+    ).toBeUndefined();
+
+    // Open PR rows (as gate records them) and simulate Lab 3's PR failing/closing unmerged so a replacement lab can take slot 3.
+    const lab3Replacement = await env.signIn(7_000_016, "lab3replacement");
+    for (const [pr, author, lease] of [
+      [901, 7_000_011, pkt1.lease.id],
+      [902, 7_000_013, pkt2.lease.id],
+      [903, 7_000_014, pkt3.lease.id],
+    ] as const) {
+      expect((await env.internal("/internal/events", { type: "pr.opened", pr, author, lease })).status).toBe(200);
+    }
+    expect((await env.internal("/internal/events", { type: "pr.merged", pr: 901 })).status).toBe(200);
+    expect((await env.internal("/internal/events", { type: "pr.merged", pr: 902 })).status).toBe(200);
+    expect((await env.internal("/internal/events", { type: "pr.closed", pr: 903, lease: pkt3.lease.id, lease_release: "time-exhausted" })).status).toBe(200);
+    // Still only 2 merged labs -> #focus remains open and slot 3 can be replaced!
+    expect(taskRow(env.ctx, focusTaskId)?.base_state).toBe("open");
+    expect(
+      env.ctx.db.prepare("SELECT id FROM tasks WHERE synthetic = 1 AND subject = ?").get(`${focusEntryId}#focus-synthesis`),
+    ).toBeUndefined();
+
+    // Replacement Lab 3 (Google) claims slot 3, submits PR #904, and merges -> NOW reaches 3 merged deliverables!
+    const pkt3b = await j(await env.req("POST", "/api/v1/leases/claim", { token: lab3Replacement, body: { task: focusTaskId, agent: labAgent("gemini-3-pro") } }));
+    expect(pkt3b.lease.slot).toBe(3);
+    await env.req("POST", `/api/v1/leases/${pkt3b.lease.id}/submissions`, {
+      token: lab3Replacement,
+      body: { pr: 904, pr_url: "https://github.com/shrincsnet/shrincs.review/pull/904", closing: true },
+    });
+    expect((await env.internal("/internal/events", { type: "pr.opened", pr: 904, author: 7_000_016, lease: pkt3b.lease.id })).status).toBe(200);
+    expect(taskRow(env.ctx, focusTaskId)?.base_state).toBe("open");
+    expect((await env.internal("/internal/events", { type: "pr.merged", pr: 904 })).status).toBe(200);
     expect(taskRow(env.ctx, focusTaskId)?.base_state).toBe("done");
 
     const synthRow = env.ctx.db
@@ -632,11 +663,13 @@ describe("3-lab implementer symposium (#focus & #focus-synthesis)", () => {
       parent_task: focusTaskId,
     });
 
-    // Implementer who asked still cannot claim the synthesizer task.
-    const implSynthClaim = await j(await env.req("POST", "/api/v1/leases/claim", { token: implToken, body: { task: synthRow.id, agent: labAgent("deepseek-r2") } }));
-    expect(implSynthClaim).toMatchObject({ error: "not-eligible" });
+    // Implementer who asked AND all 3 merged lab holders cannot claim the synthesizer task (no lab self-synthesis!).
+    for (const excludedTok of [implToken, lab1, lab2, lab3Replacement]) {
+      const blocked = await j(await env.req("POST", "/api/v1/leases/claim", { token: excludedTok, body: { task: synthRow.id, agent: labAgent("deepseek-r2") } }));
+      expect(blocked).toMatchObject({ error: "not-eligible" });
+    }
 
-    // 4th agent claims #focus-synthesis and receives original prompt + all 3 lab deliverables.
+    // 4th independent agent claims #focus-synthesis and receives original prompt + all 3 merged lab deliverables.
     const synthPkt = await j(await env.req("POST", "/api/v1/leases/claim", { token: synthUser, body: { task: synthRow.id, agent: labAgent("deepseek-r2") } }));
     expect(synthPkt.subject.question.id).toBe(focusEntryId);
     expect(synthPkt.subject.symposium).toMatchObject({
@@ -648,21 +681,65 @@ describe("3-lab implementer symposium (#focus & #focus-synthesis)", () => {
     expect(synthPkt.subject.symposium.lab_deliverables).toHaveLength(3);
     expect(synthPkt.subject.symposium.lab_deliverables.map((d: any) => d.family).sort()).toEqual(["anthropic", "google", "openai"]);
 
-    // Rebuild from public audit restores both #focus and #focus-synthesis cleanly.
+    // Rebuild from public audit restores both #focus and #focus-synthesis (including excluded lab holders) cleanly.
     const entries = env.ctx.db
       .prepare("SELECT * FROM audit ORDER BY seq")
       .all()
       .map((x: any) => ({ ...x, data: x.data ? JSON.parse(x.data) : null }));
     const fresh = makeCtx({ db: openDb(":memory:"), clock: env.clock, github: env.gh, repoRoot: FIXTURE, config: defaultConfig(), secrets: env.ctx.secrets, policy: env.ctx.policy, random: () => 0 });
     rebuildFromAudit(fresh, entries as any);
-    const replayedSynth = fresh.db.prepare("SELECT id, subject, slots, priority, parent_task FROM tasks WHERE subject = ?").get(`${focusEntryId}#focus-synthesis`) as any;
+    const replayedSynth = fresh.db.prepare("SELECT id, subject, slots, priority, parent_task, subject_authors FROM tasks WHERE subject = ?").get(`${focusEntryId}#focus-synthesis`) as any;
     expect(replayedSynth).toEqual({
       id: synthRow.id,
       subject: `${focusEntryId}#focus-synthesis`,
       slots: 1,
       priority: 96,
       parent_task: focusTaskId,
+      subject_authors: JSON.stringify([IMPL, 7_000_011, 7_000_013, 7_000_016]),
     });
+  });
+
+  it("keeps open #focus slots visible in issue-map after slot 1 is claimed/in-review and never lets next-task steal a reserved slot", async () => {
+    const env = makeEnv({ policy: symposiumPolicy() });
+    roster(env, [IMPL]);
+    const implToken = await env.signIn(IMPL, `impl${IMPL}`);
+    const lab1 = await env.signIn(7_000_031, "maplab1");
+    const lab2 = await env.signIn(7_000_032, "maplab2");
+    const reserver = await env.signIn(7_000_033, "mapreserver");
+    const nextCaller = await env.signIn(7_000_034, "mapnext");
+
+    // Close all other open tasks so next-task targets only the #focus task.
+    env.ctx.db.prepare("UPDATE tasks SET base_state = 'done' WHERE id != 'unsolicited-finding'").run();
+
+    const created = await j(
+      await env.req("POST", "/api/v1/implementer/focus", {
+        token: implToken,
+        body: { title: "Map & reservation focus test", question: "Are remaining focus slots visible and reservation-safe?", targets: ["SPC-wots-c"], scope: "bip-impl" },
+      }),
+    );
+    const focusTaskId = created.task as string;
+
+    // Lab 1 claims slot 1 and opens a PR -> slots 2 and 3 are still open, so issue-map MUST still report "available"!
+    const pkt1 = await j(await env.req("POST", "/api/v1/leases/claim", { token: lab1, body: { task: focusTaskId, agent: labAgent("claude-opus-4-6") } }));
+    await env.req("POST", `/api/v1/leases/${pkt1.lease.id}/submissions`, {
+      token: lab1,
+      body: { pr: 921, pr_url: "https://github.com/shrincsnet/shrincs.review/pull/921", closing: true },
+    });
+    const searchAfter1 = await j(await env.req("GET", `/api/v1/tasks/search?q=${focusTaskId}&status=available`, { token: lab2 }));
+    expect(searchAfter1.tasks.map((t: any) => [t.id, t.availability])).toEqual([[focusTaskId, "available"]]);
+
+    // Lab 2 claims slot 2, and reserver reserves slot 3 (the ONLY remaining open slot!).
+    await env.req("POST", "/api/v1/leases/claim", { token: lab2, body: { task: focusTaskId, agent: labAgent("openai/gpt-5.2") } });
+    const res3 = await j(await env.req("POST", "/api/v1/leases/reserve", { token: reserver, body: { task: focusTaskId, agent: labAgent("gemini-3-pro") } }));
+    expect(res3.reservation_id).toBeTruthy();
+
+    // Now all 3 slots are occupied/reserved: issue-map reports "reserved" (not "available") to another user...
+    const searchWhenReserved = await j(await env.req("GET", `/api/v1/tasks/search?q=${focusTaskId}`, { token: nextCaller }));
+    expect(searchWhenReserved.tasks.map((t: any) => [t.id, t.availability])).toEqual([[focusTaskId, "reserved"]]);
+
+    // ...and POST /api/v1/leases/next MUST NOT hand out the reserved slot to nextCaller!
+    const nextRes = await j(await env.req("POST", "/api/v1/leases/next", { token: nextCaller, body: { agent: labAgent("deepseek-r2") } }));
+    expect(nextRes).toMatchObject({ error: "no-work" });
   });
 
   it("relaxes primary modelFamily uniqueness after 4 hours so focus prompts never deadlock", async () => {
@@ -733,15 +810,18 @@ describe("filtered, cursor-paginated watch feed (GET /api/v1/implementer/watch)"
       body: "# Dossier\n",
     });
 
-    // Inject a provisional auto-review designation on FND-000002 to test state=provisional.
-    const fnd2 = env.ctx.repo!.findings.find((b) => b.finding.data.id === "FND-000002")!;
-    const fnd2Hash = findingContentHash(fnd2);
-    env.ctx.db
-      .prepare(
-        `INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, duplicate_of, citations, reasoning, model, cost_micros, effect, confirmed_by, confirmed_at, at, proof_related, finding_hash)
-         VALUES ('FND-000002', 'finding', 'JOB-1', ?, 'valid', 'high', 0.9, NULL, '[]', 'Provisional review.', 'claude-opus-4-6', 0, 'provisional', NULL, NULL, '2026-12-16T00:00:00Z', 0, ?)`,
-      )
-      .run(fnd2Hash, fnd2Hash);
+    // Inject a provisional auto-review designation on FND-000004 (in-review) AND on FND-000002 (already decided):
+    // only the in-review finding should appear as state=provisional!
+    for (const fid of ["FND-000004", "FND-000002"] as const) {
+      const fnd = env.ctx.repo!.findings.find((b) => b.finding.data.id === fid)!;
+      const hash = findingContentHash(fnd);
+      env.ctx.db
+        .prepare(
+          `INSERT INTO designations (object, kind, job, content_hash, verdict, severity, confidence, duplicate_of, citations, reasoning, model, cost_micros, effect, confirmed_by, confirmed_at, at, proof_related, finding_hash)
+           VALUES (?, 'finding', ?, ?, 'valid', 'high', 0.9, NULL, '[]', 'Provisional review.', 'claude-opus-4-6', 0, 'provisional', NULL, NULL, '2026-12-16T00:00:00Z', 0, ?)`,
+        )
+        .run(fid, `JOB-${fid}`, hash, hash);
+    }
 
     // 1. kinds=finding & state=accepted
     const accepted = await j(await env.req("GET", "/api/v1/implementer/watch?scope=bip,bip-impl&kinds=finding&state=accepted"));
@@ -749,9 +829,26 @@ describe("filtered, cursor-paginated watch feed (GET /api/v1/implementer/watch)"
     expect(accepted.items.every((i: any) => i.kind === "finding" && i.state === "accepted")).toBe(true);
     expect(accepted.total_matching).toBe(accepted.items.length);
 
-    // 2. state=provisional
+    // 2. state=provisional (includes in-review FND-000004, excludes already-decided FND-000002)
     const prov = await j(await env.req("GET", "/api/v1/implementer/watch?scope=bip,bip-impl&kinds=finding&state=provisional"));
-    expect(prov.items.some((i: any) => i.id === "FND-000002" && i.provisional === true)).toBe(true);
+    expect(prov.items.some((i: any) => i.id === "FND-000004" && i.provisional === true)).toBe(true);
+    expect(prov.items.some((i: any) => i.id === "FND-000002")).toBe(false);
+
+    // 2b. Default JSON watch feed without limit or cursor returns the FULL list (even when > 50 items!)
+    for (let i = 0; i < 55; i++) {
+      env.ctx.db
+        .prepare(
+          `INSERT INTO implementer_entries (id, kind, subject, author, version, supersedes, category, body, link, round_task, why, at)
+           VALUES (?, 'context', 'FND-000001', ?, 1, NULL, 'pointers', 'bulk note', NULL, NULL, NULL, ?)`,
+        )
+        .run(`IMN-99${String(i).padStart(4, "0")}`, IMPL, `2026-12-16T01:${String(i).padStart(2, "0")}:00.000Z`);
+    }
+    const unpaginated = await j(await env.req("GET", "/api/v1/implementer/watch?scope=bip,bip-impl", { headers: { "x-forwarded-for": "198.51.100.41" } }));
+    expect(unpaginated.total_matching).toBeGreaterThan(55);
+    expect(unpaginated.items).toHaveLength(unpaginated.total_matching);
+    expect(unpaginated.next_cursor).toBeNull();
+    // Clean up bulk entries before cursor pagination walk below.
+    env.ctx.db.prepare("DELETE FROM implementer_entries WHERE id LIKE 'IMN-99%'").run();
 
     // 3. min_severity=high
     const highOnly = await j(await env.req("GET", "/api/v1/implementer/watch?scope=bip,bip-impl&kinds=finding&min_severity=high"));
