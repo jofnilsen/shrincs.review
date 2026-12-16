@@ -16,6 +16,10 @@ if (!port) throw new Error("read-worker must run as a worker thread");
 const init = workerData as WorkerInit;
 const db = new DatabaseSync(init.dbPath, { readOnly: true });
 db.exec("PRAGMA busy_timeout = 5000;");
+if (init.dbPath !== ":memory:") {
+  db.exec("PRAGMA cache_size = -65536;");
+  db.exec("PRAGMA mmap_size = 2147483648;");
+}
 const records = new LeanRecordCache(init.spoolDir);
 let searchIndex: SearchIndex | undefined;
 
@@ -53,7 +57,7 @@ function run(job: ReadJob, { state, repo }: NonNullable<typeof loaded>, throughp
       const snapshot = buildSnapshot(ctx);
       const raw = new TextEncoder().encode(JSON.stringify(snapshot));
       const gzip = gzipSync(raw, { level: 4 });
-      return { raw, gzip: new Uint8Array(gzip), generatedAt: snapshot.generated_at };
+      return { gzip: new Uint8Array(gzip), generatedAt: snapshot.generated_at };
     }
     searchIndex ??= new SearchIndex(init.spoolDir);
     ctx.searchIndex = searchIndex;
@@ -75,7 +79,10 @@ async function handle(id: number, job: ReadJob): Promise<void> {
     if (!loaded) throw new Error("no state");
     const throughput = new Set<number>();
     const value = run(job, loaded, throughput, () => { started = performance.now(); });
-    if (typeof value !== "string") transfer.push(value.raw.buffer as ArrayBuffer, value.gzip.buffer as ArrayBuffer);
+    if (typeof value !== "string") {
+      if (value.raw) transfer.push(value.raw.buffer as ArrayBuffer);
+      transfer.push(value.gzip.buffer as ArrayBuffer);
+    }
     reply = { id, ok: true, value, ms: ms(), throughput: [...throughput] };
   } catch (error) {
     const kind = error instanceof InvalidParams ? "invalid-params" : error instanceof TooLarge ? "too-large" : "failed";
